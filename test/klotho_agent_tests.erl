@@ -63,7 +63,7 @@ mock_tool_calls_response(ToolCalls) ->
     }.
 
 make_tool_call(Id, Name, ArgsMap) ->
-    ArgsBin = json:encode(ArgsMap),
+    ArgsBin = iolist_to_binary(json:encode(ArgsMap)),
     #{<<"id">> => Id,
       <<"type">> => <<"function">>,
       <<"function">> => #{<<"name">> => Name,
@@ -187,7 +187,9 @@ single_tool_call_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         FeedbackRef = make_ref(),
+         TestPid = self(),
+         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -196,13 +198,27 @@ single_tool_call_test_() ->
                                          #{<<"text">> => <<"world">>}),
                      {ok, mock_tool_calls_response([TC])};
                  _ ->
+                     TestPid ! {FeedbackRef, Msgs},
                      {ok, mock_stop_response(<<"Done: world">>)}
              end
          end),
          Config = base_config(<<"Say world">>, [echo_tool()]),
          {ok, Pid} = klotho_agent:start_link(Config),
          {ok, Result} = klotho_agent:run(Pid, 5000),
+         FeedbackMessages = receive
+             {FeedbackRef, CapturedMessages} -> CapturedMessages
+         end,
+         [ToolMsg, AssistantMsg | _] = lists:reverse(FeedbackMessages),
          [
+          ?_assertMatch(
+             #{<<"role">> := <<"assistant">>,
+               <<"tool_calls">> := [#{<<"id">> := <<"tc-1">>}]},
+             AssistantMsg),
+          ?_assertEqual(<<"tool">>, maps:get(<<"role">>, ToolMsg)),
+          ?_assertEqual(<<"tc-1">>,
+                        maps:get(<<"tool_call_id">>, ToolMsg)),
+          ?_assertEqual(<<"world">>,
+                        maps:get(<<"content">>, ToolMsg)),
           ?_assertEqual(ok, Result#klotho_result.status),
           ?_assertEqual(<<"Done: world">>, Result#klotho_result.message),
           ?_assertEqual(1, Result#klotho_result.total_steps),
