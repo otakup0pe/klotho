@@ -1,6 +1,6 @@
 {application, klotho, [
     {description, "OTP library for the LLM agent tool-use loop"},
-    {vsn, "0.1.1"},
+    {vsn, "1.0.0"},
     {registered, []},
     {mod, {klotho_app, []}},
     {applications, [
