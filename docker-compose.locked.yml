@@ -1,0 +1,8 @@
+---
+services:
+  test:
+    volumes:
+      - locked_checkouts:/app/_checkouts:ro
+
+volumes:
+  locked_checkouts:

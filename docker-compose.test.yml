@@ -14,8 +14,6 @@ services:
       # Matches REBAR_CACHE_DIR in Dockerfile.test. Not under /root, because
       # the container no longer runs as root.
       - rebar3_cache:/cache
-    environment:
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     command: ["make", "local-test"]
 
 volumes:

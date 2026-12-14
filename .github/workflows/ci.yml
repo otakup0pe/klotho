@@ -37,31 +37,16 @@ jobs:
   test:
     needs: rebar3
     runs-on: ubuntu-latest
-    container:
-      # Digest-pinned: a tag can be re-pushed, a digest cannot. Keep in step
-      # with Dockerfile.test's FROM.
-      image: erlang:27.3.4.9-slim@sha256:a8403c4e5ec42d6b48fe023ae1afd4e0fcfcb7272a559a6c5aa69d2f9d05ff12
-
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Install build deps
-        run: apt-get update && apt-get install -y make git curl
-
-      - name: Install rebar3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # 4.4.0
+        with:
+          persist-credentials: false
+      - name: Check the Dockerfile rebar3 pin against the attested release
         env:
-          REBAR3_SHA256: ${{ needs.rebar3.outputs.sha256 }}
-        run: |
-          set -e
-          curl -fsSL \
-            "https://github.com/erlang/rebar3/releases/download/${REBAR3_VERSION}/rebar3" \
-            -o /usr/local/bin/rebar3
-          echo "${REBAR3_SHA256}  /usr/local/bin/rebar3" | sha256sum -c -
-          chmod +x /usr/local/bin/rebar3
-          rebar3 version
-
+          ATTESTED_REBAR3_SHA256: ${{ needs.rebar3.outputs.sha256 }}
+        run: make lint-rebar3-pin
       - name: Run tests
-        run: make local-test
+        run: make test-locked
 
   secrets:
     runs-on: ubuntu-latest

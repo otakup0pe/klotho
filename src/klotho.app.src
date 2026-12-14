@@ -7,7 +7,7 @@
         kernel,
         stdlib,
         inets,
-        erl_openrouter
+        erl_llm
     ]},
     {optional_applications, [erl_mcp]},
     {env, []},

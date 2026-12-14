@@ -8,7 +8,6 @@
 %% `awaiting_resume' until resumed or stopped.
 
 -include("klotho.hrl").
--include_lib("erl_openrouter/include/openrouter.hrl").
 
 -export([start_link/1, child_spec/1, run/2, resume/2, status/1, stop/1]).
 
@@ -37,7 +36,7 @@
                       | undefined,
 
     %% Runtime
-    messages         :: [map()],
+    messages         :: [erl_llm:message()],
     steps            :: [#klotho_step{}],
     step_count = 0   :: non_neg_integer(),
     turn_count = 0   :: non_neg_integer(),
@@ -50,9 +49,9 @@
     last_error       :: term() | undefined,
 
     %% Dispatching state
-    pending_calls    :: [map()] | undefined,
-    pending_results  :: [map()] | undefined,
-    dispatch_refs    :: #{reference() => map()} | undefined,
+    pending_calls    :: [erl_llm:tool_call()] | undefined,
+    pending_results  :: [erl_llm:message()] | undefined,
+    dispatch_refs    :: #{reference() => erl_llm:tool_call()} | undefined,
     dispatch_pids    :: #{reference() => pid()} | undefined,
     tool_timers      :: #{reference() => reference()} | undefined
 }).
@@ -94,7 +93,8 @@ run(Pid, Timeout) ->
 %% same process that called run/2.  Returns {error, invalid_state}
 %% if the agent is not awaiting resume, or {error, foreign_caller}
 %% if called from a different process.
--spec resume(pid(), binary() | map()) -> {ok, #klotho_result{}} | {error, term()}.
+-spec resume(pid(), binary() | erl_llm:message()) ->
+    {ok, #klotho_result{}} | {error, term()}.
 resume(Pid, NewUserMessage) ->
     gen_server:call(Pid, {resume, NewUserMessage}, infinity).
 
@@ -321,10 +321,14 @@ validate_config(Config) when is_map(Config) ->
               orelse MaxTurns =:= infinity,
         true = is_integer(MaxWallClock) andalso MaxWallClock > 0,
 
-        SysMsgs = [#{<<"role">> => <<"system">>, <<"content">> => M}
-                   || M <- SystemMessages],
-        UserMsgs = [#{<<"role">> => <<"user">>, <<"content">> => M}
-                    || M <- UserMessages],
+        SysMsgs = [
+            erl_llm:new_message(#{role => system, content => M})
+            || M <- SystemMessages
+        ],
+        UserMsgs = [
+            erl_llm:new_message(#{role => user, content => M})
+            || M <- UserMessages
+        ],
         Messages = SysMsgs ++ UserMsgs,
 
         {ok, #state{
@@ -353,11 +357,15 @@ validate_config(_) ->
     {error, not_a_map}.
 
 call_llm(LLM, Messages, Tools) ->
+    Orchestrator = maps:get(orchestrator, LLM, erl_llm),
     Model = maps:get(model, LLM),
-    Temperature = maps:get(temperature, LLM, 0.7),
     ExtraOpts = maps:get(opts, LLM, #{}),
 
-    Opts0 = maps:merge(ExtraOpts, #{model => Model, temperature => Temperature}),
+    BaseOpts = ExtraOpts#{model => Model},
+    Opts0 = case maps:find(temperature, LLM) of
+        {ok, Temperature} -> BaseOpts#{temperature => Temperature};
+        error -> BaseOpts
+    end,
     Opts1 = case maps:find(operation, LLM) of
         {ok, Op} -> Opts0#{operation => Op};
         error -> Opts0
@@ -369,38 +377,45 @@ call_llm(LLM, Messages, Tools) ->
             Opts1#{tools => EncodedTools}
     end,
 
-    openrouter:chat(Messages, Opts).
+    Orchestrator:chat(Messages, Opts).
 
 encode_tools(Tools) ->
     [encode_tool(T) || T <- Tools].
 
 encode_tool(#klotho_tool{name = Name, description = Desc, input_schema = Schema}) ->
-    #tool{
-        type = <<"function">>,
-        function = #tool_function{
-            name = Name,
-            description = Desc,
-            parameters = Schema
-        }
+    erl_llm:new_tool(#{
+        name => Name,
+        description => Desc,
+        parameters => Schema
+    }).
+
+response_metadata(Response) ->
+    Usage = erl_llm:response_usage(Response),
+    #{
+        request_id => erl_llm:response_request_id(Response),
+        response_id => erl_llm:response_id(Response),
+        model => erl_llm:response_model(Response),
+        input_tokens => erl_llm:usage_input_tokens(Usage),
+        output_tokens => erl_llm:usage_output_tokens(Usage),
+        total_tokens => erl_llm:usage_total_tokens(Usage),
+        cost => erl_llm:response_cost(Response)
     }.
 
-handle_llm_response(#chat_response{choices = Choices}, State) ->
-    case Choices of
-        [Choice | _] ->
-            Message = maps:get(<<"message">>, Choice, #{}),
-            FinishReason = maps:get(<<"finish_reason">>, Choice, undefined),
-            logger:debug("klotho_agent llm_response finish_reason=~p choices=~b",
-                         [FinishReason, length(Choices)]),
+handle_llm_response(Response, State) ->
+    emit_telemetry(State, {llm_response, response_metadata(Response)}),
+    case erl_llm:response_outputs(Response) of
+        [Output | _] = Outputs ->
+            Message = erl_llm:output_message(Output),
+            FinishReason = erl_llm:output_finish_reason(Output),
+            logger:debug("klotho_agent llm_response finish_reason=~p outputs=~b",
+                         [FinishReason, length(Outputs)]),
             handle_choice(Message, FinishReason, State);
         [] ->
-            finish_with_error({llm_error, empty_choices}, State)
-    end;
-handle_llm_response(Other, State) ->
-    finish_with_error({llm_error, {unexpected_response, Other}}, State).
+            finish_with_error({llm_error, empty_outputs}, State)
+    end.
 
-handle_choice(Message, FinishReason, State)
-  when FinishReason =:= <<"stop">>; FinishReason =:= stop ->
-    Content = maps:get(<<"content">>, Message, <<>>),
+handle_choice(Message, stop, State) ->
+    Content = erl_llm:message_content(Message),
     logger:debug("klotho_agent choice=stop turn=~b preview=~s",
                  [State#state.turn_count, truncate_preview(Content, 200)]),
     Elapsed = elapsed_ms(State),
@@ -412,12 +427,11 @@ handle_choice(Message, FinishReason, State)
         total_steps = State#state.step_count,
         turn_number = TurnNumber,
         elapsed_ms = Elapsed,
-        finish_reason = FinishReason
+        finish_reason = stop
     },
     emit_telemetry(State, {turn_end, TurnNumber}),
     emit_telemetry(State, {done, Result}),
-    AssistantMsg = #{<<"role">> => <<"assistant">>, <<"content">> => Content},
-    NewMessages = State#state.messages ++ [AssistantMsg],
+    NewMessages = State#state.messages ++ [Message],
     NewState = State#state{
         phase = awaiting_resume,
         messages = NewMessages,
@@ -426,9 +440,8 @@ handle_choice(Message, FinishReason, State)
     gen_server:reply(State#state.caller, {ok, Result}),
     {noreply, NewState#state{caller = undefined}};
 
-handle_choice(Message, FinishReason, State)
-  when FinishReason =:= <<"tool_calls">>; FinishReason =:= tool_calls ->
-    ToolCalls = maps:get(<<"tool_calls">>, Message, []),
+handle_choice(Message, tool_calls, State) ->
+    ToolCalls = erl_llm:message_tool_calls(Message),
     logger:debug("klotho_agent choice=tool_calls turn=~b tool_count=~b",
                  [State#state.turn_count, length(ToolCalls)]),
     case ToolCalls of
@@ -442,10 +455,7 @@ handle_choice(Message, FinishReason, State)
                 false ->
                     case check_wall_clock(State) of
                         ok ->
-                            AssistantMsg = #{<<"role">> => <<"assistant">>,
-                                            <<"content">> => null,
-                                            <<"tool_calls">> => ToolCalls},
-                            NewMessages = State#state.messages ++ [AssistantMsg],
+                            NewMessages = State#state.messages ++ [Message],
                             TurnNumber = State#state.turn_count,
                             emit_telemetry(State, {tool_calls, NewStepCount,
                                                    TurnNumber, ToolCalls}),
@@ -462,8 +472,7 @@ handle_choice(Message, FinishReason, State)
     end;
 
 handle_choice(Message, FinishReason, State) ->
-    %% Other finish reasons (length, content_filter, etc.)
-    Content = maps:get(<<"content">>, Message, <<>>),
+    Content = erl_llm:message_content(Message),
     logger:debug("klotho_agent choice=other finish_reason=~p turn=~b preview=~s",
                  [FinishReason, State#state.turn_count,
                   truncate_preview(Content, 200)]),
@@ -480,8 +489,7 @@ handle_choice(Message, FinishReason, State) ->
     },
     emit_telemetry(State, {turn_end, TurnNumber}),
     emit_telemetry(State, {finished, FinishReason, Result}),
-    AssistantMsg = #{<<"role">> => <<"assistant">>, <<"content">> => Content},
-    NewMessages = State#state.messages ++ [AssistantMsg],
+    NewMessages = State#state.messages ++ [Message],
     NewState = State#state{
         phase = awaiting_resume,
         messages = NewMessages,
@@ -491,18 +499,15 @@ handle_choice(Message, FinishReason, State) ->
     {noreply, NewState#state{caller = undefined}}.
 
 dispatch_tool_calls(ToolCalls, Tools, ToolTimeout) ->
-    ToolNames = [maps:get(<<"name">>, maps:get(<<"function">>, TC, #{}), <<>>)
-                 || TC <- ToolCalls],
+    ToolNames = [erl_llm:tool_call_name(TC) || TC <- ToolCalls],
     logger:debug("klotho_agent dispatch_tool_calls count=~b names=~p",
                  [length(ToolCalls), ToolNames]),
     Self = self(),
     ToolMap = build_tool_map(Tools),
     {RefTcPairs, PidMap, TimerMap} = lists:foldl(fun(TC, {Pairs, Pids, Timers}) ->
-        FunMap = maps:get(<<"function">>, TC, #{}),
-        ToolName = maps:get(<<"name">>, FunMap, <<>>),
-        ToolCallId = maps:get(<<"id">>, TC, <<>>),
-        ArgsRaw = maps:get(<<"arguments">>, FunMap, <<"{}">>),
-        Args = decode_arguments(ArgsRaw),
+        ToolName = erl_llm:tool_call_name(TC),
+        ToolCallId = erl_llm:tool_call_id(TC),
+        Args = erl_llm:tool_call_arguments(TC),
 
         Ref = make_ref(),
         {Pid, MonRef} = spawn_monitor(fun() ->
@@ -539,18 +544,6 @@ call_handler(Fun, Args) when is_function(Fun, 1) ->
 call_handler({Mod, Fun}, Args) ->
     Mod:Fun(Args).
 
-decode_arguments(Bin) when is_binary(Bin) ->
-    try json:decode(Bin) of
-        Map when is_map(Map) -> Map;
-        _ -> #{}
-    catch
-        _:_ -> #{}
-    end;
-decode_arguments(Map) when is_map(Map) ->
-    Map;
-decode_arguments(_) ->
-    #{}.
-
 handle_tool_result(Ref, ToolCallId, Result, State) ->
     case maps:take(Ref, State#state.dispatch_refs) of
         {_TC, RemainingRefs} ->
@@ -560,9 +553,11 @@ handle_tool_result(Ref, ToolCallId, Result, State) ->
             NewTimers = cancel_tool_timer(Ref, State#state.tool_timers),
             NewPids = maps:remove(Ref, State#state.dispatch_pids),
             Content = format_tool_result(Result),
-            ToolMsg = #{<<"role">> => <<"tool">>,
-                        <<"tool_call_id">> => ToolCallId,
-                        <<"content">> => Content},
+            ToolMsg = erl_llm:new_message(#{
+                role => tool,
+                tool_call_id => ToolCallId,
+                content => Content
+            }),
             NewResults = [ToolMsg | State#state.pending_results],
             case maps:size(RemainingRefs) of
                 0 ->
@@ -674,38 +669,44 @@ reply_and_stop(Result, State) ->
             {stop, normal, State#state{caller = undefined, phase = failed}}
     end.
 
+-spec truncate_preview(binary() | undefined, 200) -> binary().
 truncate_preview(Bin, Max) when is_binary(Bin), byte_size(Bin) =< Max ->
     Bin;
 truncate_preview(Bin, Max) when is_binary(Bin) ->
     <<Head:Max/binary, _/binary>> = Bin,
     <<Head/binary, "...">>;
-truncate_preview(List, Max) when is_list(List) ->
-    truncate_preview(iolist_to_binary(List), Max);
 truncate_preview(undefined, _Max) ->
-    <<"<undefined>">>;
-truncate_preview(null, _Max) ->
-    <<"<null>">>;
-truncate_preview(Other, Max) ->
-    truncate_preview(iolist_to_binary(io_lib:format("~p", [Other])), Max).
+    <<"<undefined>">>.
 
+-spec normalize_user_message(binary() | erl_llm:message()) ->
+    erl_llm:message().
 normalize_user_message(Msg) when is_binary(Msg) ->
-    #{<<"role">> => <<"user">>, <<"content">> => Msg};
-normalize_user_message(#{<<"role">> := <<"user">>} = Msg) ->
-    Msg;
-normalize_user_message(#{role := user, content := Content}) ->
-    #{<<"role">> => <<"user">>, <<"content">> => Content}.
+    erl_llm:new_message(#{role => user, content => Msg});
+normalize_user_message(Msg) ->
+    user = erl_llm:message_role(Msg),
+    Msg.
 
 find_last_assistant_message(Messages) ->
     find_last_assistant_message(Messages, undefined).
 
 find_last_assistant_message([], Acc) ->
     Acc;
-find_last_assistant_message([#{<<"role">> := <<"assistant">>,
-                               <<"content">> := Content} | Rest], _Acc)
-  when Content =/= null ->
-    find_last_assistant_message(Rest, Content);
-find_last_assistant_message([_ | Rest], Acc) ->
-    find_last_assistant_message(Rest, Acc).
+find_last_assistant_message([Message | Rest], Acc) ->
+    case erl_llm:message_role(Message) of
+        assistant ->
+            case erl_llm:message_content(Message) of
+                undefined ->
+                    find_last_assistant_message(Rest, Acc);
+                Content ->
+                    find_last_assistant_message(Rest, Content)
+            end;
+        system ->
+            find_last_assistant_message(Rest, Acc);
+        user ->
+            find_last_assistant_message(Rest, Acc);
+        tool ->
+            find_last_assistant_message(Rest, Acc)
+    end.
 
 elapsed_ms(#state{start_time = undefined}) -> 0;
 elapsed_ms(#state{start_time = Start}) ->

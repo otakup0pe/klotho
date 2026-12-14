@@ -1,7 +1,6 @@
 -module(klotho_agent_tests).
 -include_lib("eunit/include/eunit.hrl").
 -include("klotho.hrl").
--include_lib("erl_openrouter/include/openrouter.hrl").
 
 %%%===================================================================
 %%% Test helpers
@@ -17,57 +16,71 @@ base_config(UserMsg, Tools) ->
         user_messages => [UserMsg]
     }.
 
-%% Build a mock chat_response that finishes with stop.
 mock_stop_response(Content) ->
-    #chat_response{
-        id = <<"resp-1">>,
-        model = <<"test/model">>,
-        choices = [#{
-            <<"message">> => #{<<"role">> => <<"assistant">>,
-                               <<"content">> => Content},
-            <<"finish_reason">> => <<"stop">>
-        }],
-        usage = #{},
-        cost = 0.0
-    }.
+    Message = erl_llm:new_message(#{
+        role => assistant,
+        content => Content
+    }),
+    Output = erl_llm:new_output(#{
+        message => Message,
+        finish_reason => stop
+    }),
+    erl_llm:new_response(#{
+        id => <<"resp-1">>,
+        model => <<"test/model">>,
+        outputs => [Output],
+        usage => erl_llm:new_usage(#{
+            input_tokens => 7,
+            output_tokens => 3,
+            total_tokens => 10
+        }),
+        cost => 0.0,
+        request_id => <<"req-1">>
+    }).
 
-%% Build a mock chat_response truncated by the token ceiling
-%% (finish_reason=length). Partial content, no tool_calls -- this is the
-%% case that was previously indistinguishable from a natural stop.
 mock_length_response(Content) ->
-    #chat_response{
-        id = <<"resp-len">>,
-        model = <<"test/model">>,
-        choices = [#{
-            <<"message">> => #{<<"role">> => <<"assistant">>,
-                               <<"content">> => Content},
-            <<"finish_reason">> => <<"length">>
-        }],
-        usage = #{},
-        cost = 0.0
-    }.
+    Message = erl_llm:new_message(#{
+        role => assistant,
+        content => Content
+    }),
+    Output = erl_llm:new_output(#{
+        message => Message,
+        finish_reason => length
+    }),
+    erl_llm:new_response(#{
+        id => <<"resp-len">>,
+        model => <<"test/model">>,
+        outputs => [Output],
+        cost => 0.0
+    }).
 
-%% Build a mock chat_response that requests tool calls.
 mock_tool_calls_response(ToolCalls) ->
-    #chat_response{
-        id = <<"resp-tc">>,
-        model = <<"test/model">>,
-        choices = [#{
-            <<"message">> => #{<<"role">> => <<"assistant">>,
-                               <<"content">> => null,
-                               <<"tool_calls">> => ToolCalls},
-            <<"finish_reason">> => <<"tool_calls">>
-        }],
-        usage = #{},
-        cost = 0.0
-    }.
+    Message = erl_llm:new_message(#{
+        role => assistant,
+        tool_calls => ToolCalls,
+        provider_data => #{test_provider => signed_replay_state}
+    }),
+    Output = erl_llm:new_output(#{
+        message => Message,
+        finish_reason => tool_calls
+    }),
+    erl_llm:new_response(#{
+        id => <<"resp-tc">>,
+        model => <<"test/model">>,
+        outputs => [Output],
+        cost => 0.0
+    }).
 
 make_tool_call(Id, Name, ArgsMap) ->
-    ArgsBin = iolist_to_binary(json:encode(ArgsMap)),
-    #{<<"id">> => Id,
-      <<"type">> => <<"function">>,
-      <<"function">> => #{<<"name">> => Name,
-                          <<"arguments">> => ArgsBin}}.
+    erl_llm:new_tool_call(#{
+        id => Id,
+        name => Name,
+        arguments => ArgsMap
+    }).
+
+messages_with_role(Role, Messages) ->
+    [Message || Message <- Messages,
+                erl_llm:message_role(Message) =:= Role].
 
 echo_tool() ->
     #klotho_tool{
@@ -103,16 +116,33 @@ crash_tool() ->
         end
     }.
 
+configured_orchestrator_is_used_test() ->
+    LLM = #{
+        model => <<"test/model">>,
+        orchestrator => klotho_test_orchestrator,
+        opts => #{test_pid => self()}
+    },
+    Config = (base_config())#{llm => LLM},
+    {ok, Pid} = klotho_agent:start_link(Config),
+    {ok, Result} = klotho_agent:run(Pid, 5000),
+    ?assertEqual(<<"configured">>, Result#klotho_result.message),
+    receive
+        {orchestrator_called, Messages, Opts} ->
+            [UserMessage] = Messages,
+            ?assertEqual(user, erl_llm:message_role(UserMessage)),
+            ?assertEqual(self(), maps:get(test_pid, Opts))
+    end.
+
 setup_meck() ->
-    meck:new(openrouter, [non_strict]),
+    meck:new(erl_llm, [passthrough]),
     ok.
 
 teardown_meck(_) ->
-    meck:unload(openrouter),
+    meck:unload(erl_llm),
     ok.
 
 %%%===================================================================
-%%% Phase 1 Tests (backward compatibility)
+%%% Agent loop tests
 %%%===================================================================
 
 %% Test: simple stop response (no tool use)
@@ -121,7 +151,7 @@ simple_stop_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"Hello there!">>)}
          end),
          Config = base_config(),
@@ -149,7 +179,7 @@ length_finish_reason_surfaces_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_length_response(<<"partial answer cut off">>)}
          end),
          Config = base_config(),
@@ -159,11 +189,11 @@ length_finish_reason_surfaces_test_() ->
           ?_assertEqual(ok, Result#klotho_result.status),
           ?_assertEqual(<<"partial answer cut off">>,
                         Result#klotho_result.message),
-          ?_assertEqual(<<"length">>, Result#klotho_result.finish_reason)
+          ?_assertEqual(length, Result#klotho_result.finish_reason)
          ]
      end}.
 
-%% Test: a natural stop surfaces finish_reason=<<"stop">>, distinct from
+%% Test: a natural stop surfaces finish_reason=stop, distinct from
 %% the truncation case above. Together the two tests prove the field
 %% actually discriminates truncated from complete.
 stop_finish_reason_surfaces_test_() ->
@@ -171,13 +201,13 @@ stop_finish_reason_surfaces_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"complete answer">>)}
          end),
          Config = base_config(),
          {ok, Pid} = klotho_agent:start_link(Config),
          {ok, Result} = klotho_agent:run(Pid, 5000),
-         [?_assertEqual(<<"stop">>, Result#klotho_result.finish_reason)]
+         [?_assertEqual(stop, Result#klotho_result.finish_reason)]
      end}.
 
 %% Test: single tool call round-trip
@@ -189,7 +219,7 @@ single_tool_call_test_() ->
          CallCount = counters:new(1, []),
          FeedbackRef = make_ref(),
          TestPid = self(),
-         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -210,15 +240,20 @@ single_tool_call_test_() ->
          end,
          [ToolMsg, AssistantMsg | _] = lists:reverse(FeedbackMessages),
          [
-          ?_assertMatch(
-             #{<<"role">> := <<"assistant">>,
-               <<"tool_calls">> := [#{<<"id">> := <<"tc-1">>}]},
-             AssistantMsg),
-          ?_assertEqual(<<"tool">>, maps:get(<<"role">>, ToolMsg)),
+          ?_assertEqual(assistant, erl_llm:message_role(AssistantMsg)),
+          ?_assertEqual(
+             signed_replay_state,
+             element(2, erl_llm:provider_data(
+                 AssistantMsg, test_provider))),
+          ?_assertEqual(
+             [<<"tc-1">>],
+             [erl_llm:tool_call_id(Call)
+              || Call <- erl_llm:message_tool_calls(AssistantMsg)]),
+          ?_assertEqual(tool, erl_llm:message_role(ToolMsg)),
           ?_assertEqual(<<"tc-1">>,
-                        maps:get(<<"tool_call_id">>, ToolMsg)),
+                        erl_llm:message_tool_call_id(ToolMsg)),
           ?_assertEqual(<<"world">>,
-                        maps:get(<<"content">>, ToolMsg)),
+                        erl_llm:message_content(ToolMsg)),
           ?_assertEqual(ok, Result#klotho_result.status),
           ?_assertEqual(<<"Done: world">>, Result#klotho_result.message),
           ?_assertEqual(1, Result#klotho_result.total_steps),
@@ -233,7 +268,7 @@ tool_error_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -242,7 +277,7 @@ tool_error_test_() ->
                      {ok, mock_tool_calls_response([TC])};
                  _ ->
                      LastMsg = lists:last(Msgs),
-                     Content = maps:get(<<"content">>, LastMsg, <<>>),
+                     Content = erl_llm:message_content(LastMsg),
                      case binary:match(Content, <<"ERROR:">>) of
                          nomatch ->
                              {ok, mock_stop_response(<<"no error seen">>)};
@@ -267,7 +302,7 @@ tool_crash_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -293,7 +328,7 @@ max_steps_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              TC = make_tool_call(<<"tc-1">>, <<"echo">>,
                                  #{<<"text">> => <<"loop">>}),
              {ok, mock_tool_calls_response([TC])}
@@ -314,10 +349,12 @@ llm_error_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
-             {error, #api_error{type = rate_limited,
-                                code = 429,
-                                message = <<"slow down">>}}
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
+             {error, erl_llm:new_error(#{
+                 type => rate_limited,
+                 code => 429,
+                 message => <<"slow down">>
+             })}
          end),
          Config = base_config(),
          {ok, Pid} = klotho_agent:start_link(Config),
@@ -360,7 +397,7 @@ telemetry_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          Self = self(),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"tele">>)}
          end),
          Config0 = base_config(),
@@ -369,6 +406,20 @@ telemetry_test_() ->
          end},
          {ok, Pid} = klotho_agent:start_link(Config),
          {ok, _Result} = klotho_agent:run(Pid, 5000),
+         ExpectedResponse = #{
+             request_id => <<"req-1">>,
+             response_id => <<"resp-1">>,
+             model => <<"test/model">>,
+             input_tokens => 7,
+             output_tokens => 3,
+             total_tokens => 10,
+             cost => 0.0
+         },
+         receive
+             {telemetry, {llm_response, ExpectedResponse}} -> ok
+         after 1000 ->
+             ?assert(false)
+         end,
          receive
              {telemetry, {done, _}} -> ok
          after 1000 ->
@@ -383,12 +434,12 @@ system_messages_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(Msgs, _Opts) ->
              [First | _] = Msgs,
-             Role = maps:get(<<"role">>, First),
-             Content = maps:get(<<"content">>, First),
+             Role = erl_llm:message_role(First),
+             Content = erl_llm:message_content(First),
              case {Role, Content} of
-                 {<<"system">>, <<"You are helpful.">>} ->
+                 {system, <<"You are helpful.">>} ->
                      {ok, mock_stop_response(<<"sys ok">>)};
                  _ ->
                      {ok, mock_stop_response(<<"sys missing">>)}
@@ -408,7 +459,7 @@ parallel_tool_calls_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -440,7 +491,7 @@ unknown_tool_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -478,7 +529,7 @@ one_shot_stop_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"one-shot">>)}
          end),
          Config = base_config(),
@@ -503,7 +554,7 @@ max_turns_infinity_accepted_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"Hi">>)}
          end),
          Config = (base_config())#{max_turns => infinity},
@@ -533,7 +584,7 @@ multi_turn_happy_path_test_() ->
      fun(_) ->
          %% Each turn: LLM does one tool call then stops.
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N rem 2 of
@@ -543,12 +594,10 @@ multi_turn_happy_path_test_() ->
                          <<"echo">>,
                          #{<<"text">> => iolist_to_binary(
                              io_lib:format("turn-~p", [length(
-                                 [M || M <- Msgs,
-                                       maps:get(<<"role">>, M, <<>>) =:= <<"user">>])]))}),
+                                 messages_with_role(user, Msgs))]))}),
                      {ok, mock_tool_calls_response([TC])};
                  1 ->
-                     UserCount = length([M || M <- Msgs,
-                                              maps:get(<<"role">>, M, <<>>) =:= <<"user">>]),
+                     UserCount = length(messages_with_role(user, Msgs)),
                      {ok, mock_stop_response(
                          iolist_to_binary(io_lib:format("reply-~p", [UserCount])))}
              end
@@ -598,7 +647,7 @@ turn_limit_exhaustion_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          Config = (base_config())#{max_turns => 3},
@@ -637,10 +686,12 @@ resume_from_failed_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          %% Force an LLM error on turn 1 to put agent in failed state
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
-             {error, #api_error{type = rate_limited,
-                                code = 429,
-                                message = <<"slow down">>}}
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
+             {error, erl_llm:new_error(#{
+                 type => rate_limited,
+                 code => 429,
+                 message => <<"slow down">>
+             })}
          end),
          Config = base_config(),
          {ok, Pid} = klotho_agent:start_link(Config),
@@ -658,7 +709,7 @@ resume_foreign_caller_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          Config = base_config(),
@@ -690,7 +741,7 @@ caller_died_on_resume_test_() ->
      fun(_) ->
          %% First call returns stop, second call blocks forever
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -729,7 +780,7 @@ caller_died_on_run_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              receive never -> ok end,
              {ok, mock_stop_response(<<"never">>)}
          end),
@@ -757,7 +808,7 @@ turn_telemetry_test_() ->
      fun(_) ->
          Self = self(),
          Events = ets:new(telemetry_events, [bag, public]),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          Config = (base_config())#{
@@ -795,7 +846,7 @@ step_turn_number_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N rem 2 of
@@ -825,25 +876,26 @@ step_turn_number_test_() ->
          ]
      end}.
 
-%% Test: resume with map-format message
-resume_map_message_test_() ->
+%% Test: resume with a pre-built neutral message
+resume_neutral_message_test_() ->
     {setup,
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
-             LastUser = lists:last([M || M <- Msgs,
-                                        maps:get(<<"role">>, M, <<>>) =:= <<"user">>]),
-             Content = maps:get(<<"content">>, LastUser, <<>>),
+         meck:expect(erl_llm, chat, fun(Msgs, _Opts) ->
+             LastUser = lists:last(messages_with_role(user, Msgs)),
+             Content = erl_llm:message_content(LastUser),
              {ok, mock_stop_response(Content)}
          end),
          Config = base_config(),
          {ok, Pid} = klotho_agent:start_link(Config),
          {ok, _R1} = klotho_agent:run(Pid, 5000),
-         %% Resume with a pre-built map
-         {ok, R2} = klotho_agent:resume(Pid,
-             #{<<"role">> => <<"user">>, <<"content">> => <<"map-msg">>}),
-         [?_assertEqual(<<"map-msg">>, R2#klotho_result.message)]
+         UserMessage = erl_llm:new_message(#{
+             role => user,
+             content => <<"neutral-msg">>
+         }),
+         {ok, R2} = klotho_agent:resume(Pid, UserMessage),
+         [?_assertEqual(<<"neutral-msg">>, R2#klotho_result.message)]
      end}.
 
 %% Test: status reflects phase correctly
@@ -852,7 +904,7 @@ status_phases_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          Config = base_config(),
@@ -904,7 +956,7 @@ tool_timeout_produces_error_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -913,10 +965,9 @@ tool_timeout_produces_error_test_() ->
                      {ok, mock_tool_calls_response([TC])};
                  _ ->
                      %% Verify the LLM saw an error message
-                     ToolMsgs = [M || M <- Msgs,
-                                      maps:get(<<"role">>, M, <<>>) =:= <<"tool">>],
+                     ToolMsgs = messages_with_role(tool, Msgs),
                      LastTool = lists:last(ToolMsgs),
-                     Content = maps:get(<<"content">>, LastTool, <<>>),
+                     Content = erl_llm:message_content(LastTool),
                      case binary:match(Content, <<"timed out">>) of
                          nomatch ->
                              {ok, mock_stop_response(<<"no timeout seen">>)};
@@ -946,7 +997,7 @@ tool_within_timeout_no_stale_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -983,7 +1034,7 @@ parallel_timeout_mixed_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -994,15 +1045,14 @@ parallel_timeout_mixed_test_() ->
                      {ok, mock_tool_calls_response([TC1, TC2, TC3])};
                  _ ->
                      %% Count tool messages: should have 3 results
-                     ToolMsgs = [M || M <- Msgs,
-                                      maps:get(<<"role">>, M, <<>>) =:= <<"tool">>],
+                     ToolMsgs = messages_with_role(tool, Msgs),
                      %% Check which ones have timeout errors
                      TimeoutMsgs = [M || M <- ToolMsgs,
                                          binary:match(
-                                             maps:get(<<"content">>, M, <<>>),
+                                             erl_llm:message_content(M),
                                              <<"timed out">>) =/= nomatch],
                      SuccessMsgs = [M || M <- ToolMsgs,
-                                         maps:get(<<"content">>, M, <<>>) =:= <<"fast done">>],
+                                         erl_llm:message_content(M) =:= <<"fast done">>],
                      Resp = iolist_to_binary(io_lib:format(
                          "tools:~p,timeouts:~p,successes:~p",
                          [length(ToolMsgs), length(TimeoutMsgs),
@@ -1032,7 +1082,7 @@ tool_timeout_telemetry_test_() ->
      fun(_) ->
          Self = self(),
          CallCount = counters:new(1, []),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              N = counters:get(CallCount, 1),
              counters:add(CallCount, 1, 1),
              case N of
@@ -1072,7 +1122,7 @@ on_terminate_normal_stop_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          Self = self(),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"final">>)}
          end),
          Config = (base_config())#{
@@ -1121,7 +1171,7 @@ on_terminate_turn_limit_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          Self = self(),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          Config = (base_config())#{
@@ -1154,7 +1204,7 @@ on_terminate_crash_safe_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          Config = (base_config())#{
@@ -1180,7 +1230,7 @@ on_terminate_caller_died_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          Self = self(),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              %% Block to keep agent alive while caller dies
              receive never -> ok end,
              {ok, mock_stop_response(<<"never">>)}
@@ -1223,10 +1273,12 @@ on_terminate_error_reason_test_() ->
      fun teardown_meck/1,
      fun(_) ->
          Self = self(),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
-             {error, #api_error{type = rate_limited,
-                                code = 429,
-                                message = <<"slow down">>}}
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
+             {error, erl_llm:new_error(#{
+                 type => rate_limited,
+                 code => 429,
+                 message => <<"slow down">>
+             })}
          end),
          Config = (base_config())#{
              on_terminate => fun(Reason, Snapshot) ->
@@ -1266,7 +1318,7 @@ on_terminate_mfa_test_() ->
          meck:expect(test_hook_mod, my_hook, fun(Reason, Snapshot) ->
              Self ! {mfa_terminated, Reason, Snapshot}
          end),
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          Config = (base_config())#{
@@ -1289,7 +1341,7 @@ on_terminate_undefined_test_() ->
      fun setup_meck/0,
      fun teardown_meck/1,
      fun(_) ->
-         meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+         meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
              {ok, mock_stop_response(<<"ok">>)}
          end),
          %% No on_terminate config -- defaults to undefined
@@ -1299,4 +1351,56 @@ on_terminate_undefined_test_() ->
          ok = klotho_agent:stop(Pid),
          timer:sleep(50),
          [?_assertNot(is_process_alive(Pid))]
+     end}.
+
+omitted_temperature_stays_omitted_test_() ->
+    {setup,
+     fun setup_meck/0,
+     fun teardown_meck/1,
+     fun(_) ->
+         Self = self(),
+         Ref = make_ref(),
+         meck:expect(erl_llm, chat, fun(_Msgs, Opts) ->
+             Self ! {Ref, Opts},
+             {ok, mock_stop_response(<<"ok">>)}
+         end),
+         Config0 = base_config(),
+         LLM0 = maps:get(llm, Config0),
+         LLM = (maps:remove(temperature, LLM0))#{
+             opts => #{provider => anthropic}
+         },
+         {ok, Pid} = klotho_agent:start_link(Config0#{llm => LLM}),
+         {ok, _} = klotho_agent:run(Pid, 5000),
+         Opts = receive {Ref, CapturedOpts} -> CapturedOpts end,
+         [
+          ?_assertEqual(false, maps:is_key(temperature, Opts)),
+          ?_assertEqual(anthropic, maps:get(provider, Opts)),
+          ?_assertEqual(<<"test/model">>, maps:get(model, Opts))
+         ]
+     end}.
+
+explicit_temperature_overrides_provider_opts_test_() ->
+    {setup,
+     fun setup_meck/0,
+     fun teardown_meck/1,
+     fun(_) ->
+         Self = self(),
+         Ref = make_ref(),
+         meck:expect(erl_llm, chat, fun(_Msgs, Opts) ->
+             Self ! {Ref, Opts},
+             {ok, mock_stop_response(<<"ok">>)}
+         end),
+         Config0 = base_config(),
+         LLM0 = maps:get(llm, Config0),
+         LLM = LLM0#{
+             temperature => 0.1,
+             opts => #{provider => anthropic, temperature => 0.9}
+         },
+         {ok, Pid} = klotho_agent:start_link(Config0#{llm => LLM}),
+         {ok, _} = klotho_agent:run(Pid, 5000),
+         Opts = receive {Ref, CapturedOpts} -> CapturedOpts end,
+         [
+          ?_assertEqual(0.1, maps:get(temperature, Opts)),
+          ?_assertEqual(anthropic, maps:get(provider, Opts))
+         ]
      end}.
