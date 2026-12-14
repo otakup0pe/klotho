@@ -9,9 +9,8 @@
 
 %% Tool definition -- the shape consumers provide to klotho.
 %%
-%% `input_schema' uses the same JSON Schema map shape as both
-%% OpenRouter function.parameters and MCP inputSchema, so adapters
-%% between tool sources and klotho are trivial.
+%% `input_schema' is a JSON Schema map shared by LLM and MCP tool
+%% adapters.
 -record(klotho_tool, {
     name         :: binary(),
     description  :: binary(),
@@ -23,8 +22,8 @@
 -record(klotho_step, {
     step_number  :: pos_integer(),
     turn_number  :: pos_integer(),
-    tool_calls   :: [map()],         %% raw tool_call maps from LLM
-    tool_results :: [map()],         %% role=tool messages sent back
+    tool_calls   :: [erl_llm:tool_call()],
+    tool_results :: [erl_llm:message()],
     duration_ms  :: non_neg_integer()
 }).
 
@@ -38,7 +37,7 @@
     error        :: term() | undefined,
     %% The upstream LLM finish reason, or undefined when no LLM
     %% response produced the result.
-    finish_reason :: binary() | atom() | undefined
+    finish_reason :: erl_llm:finish_reason()
 }).
 
 -endif.

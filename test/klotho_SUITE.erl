@@ -2,7 +2,6 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 -include("klotho.hrl").
--include_lib("erl_openrouter/include/openrouter.hrl").
 
 -export([all/0, groups/0,
          init_per_suite/1, end_per_suite/1,
@@ -39,7 +38,7 @@ end_per_suite(_Config) ->
 init_per_group(lifecycle, Config) ->
     Config;
 init_per_group(supervisor, Config) ->
-    meck:new(openrouter, [non_strict]),
+    meck:new(erl_llm, [passthrough]),
     {ok, _} = application:ensure_all_started(klotho),
     Config.
 
@@ -47,7 +46,7 @@ end_per_group(lifecycle, _Config) ->
     ok;
 end_per_group(supervisor, _Config) ->
     application:stop(klotho),
-    meck:unload(openrouter),
+    meck:unload(erl_llm),
     ok.
 
 init_per_testcase(_TC, Config) ->
@@ -61,37 +60,43 @@ end_per_testcase(_TC, _Config) ->
 %%--------------------------------------------------------------------
 
 mock_stop_response(Content) ->
-    #chat_response{
-        id = <<"resp-ct">>,
-        model = <<"test/model">>,
-        choices = [#{
-            <<"message">> => #{<<"role">> => <<"assistant">>,
-                               <<"content">> => Content},
-            <<"finish_reason">> => <<"stop">>
-        }],
-        usage = #{},
-        cost = 0.0
-    }.
+    Message = erl_llm:new_message(#{
+        role => assistant,
+        content => Content
+    }),
+    Output = erl_llm:new_output(#{
+        message => Message,
+        finish_reason => stop
+    }),
+    erl_llm:new_response(#{
+        id => <<"resp-ct">>,
+        model => <<"test/model">>,
+        outputs => [Output],
+        cost => 0.0
+    }).
 
 mock_tool_calls_response(ToolCalls) ->
-    #chat_response{
-        id = <<"resp-tc">>,
-        model = <<"test/model">>,
-        choices = [#{
-            <<"message">> => #{<<"role">> => <<"assistant">>,
-                               <<"content">> => null,
-                               <<"tool_calls">> => ToolCalls},
-            <<"finish_reason">> => <<"tool_calls">>
-        }],
-        usage = #{},
-        cost = 0.0
-    }.
+    Message = erl_llm:new_message(#{
+        role => assistant,
+        tool_calls => ToolCalls
+    }),
+    Output = erl_llm:new_output(#{
+        message => Message,
+        finish_reason => tool_calls
+    }),
+    erl_llm:new_response(#{
+        id => <<"resp-tc">>,
+        model => <<"test/model">>,
+        outputs => [Output],
+        cost => 0.0
+    }).
 
 make_tool_call(Id, Name, ArgsMap) ->
-    #{<<"id">> => Id,
-      <<"type">> => <<"function">>,
-      <<"function">> => #{<<"name">> => Name,
-                          <<"arguments">> => json:encode(ArgsMap)}}.
+    erl_llm:new_tool_call(#{
+        id => Id,
+        name => Name,
+        arguments => ArgsMap
+    }).
 
 echo_tool() ->
     #klotho_tool{
@@ -127,7 +132,7 @@ app_starts_and_stops(_Config) ->
 mcp_dependency_is_optional(_Config) ->
     {ok, Required} = application:get_key(klotho, applications),
     {ok, Optional} = application:get_key(klotho, optional_applications),
-    ?assert(lists:member(erl_openrouter, Required)),
+    ?assert(lists:member(erl_llm, Required)),
     ?assertNot(lists:member(erl_mcp, Required)),
     ?assert(lists:member(erl_mcp, Optional)),
 
@@ -142,7 +147,7 @@ mcp_dependency_is_optional(_Config) ->
 %%--------------------------------------------------------------------
 
 supervisor_start_agent(_Config) ->
-    meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+    meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
         {ok, mock_stop_response(<<"Hi">>)}
     end),
     Config = base_config(),
@@ -151,7 +156,7 @@ supervisor_start_agent(_Config) ->
     ?assert(is_process_alive(Pid)).
 
 agent_cleaned_up_after_stop(_Config) ->
-    meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+    meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
         {ok, mock_stop_response(<<"Hi">>)}
     end),
     Config = base_config(),
@@ -163,7 +168,7 @@ agent_cleaned_up_after_stop(_Config) ->
 
 agent_one_shot_via_supervisor(_Config) ->
     CallCount = counters:new(1, []),
-    meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+    meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
         N = counters:get(CallCount, 1),
         counters:add(CallCount, 1, 1),
         case N of
@@ -185,7 +190,7 @@ agent_one_shot_via_supervisor(_Config) ->
 
 agent_multi_turn_via_supervisor(_Config) ->
     CallCount = counters:new(1, []),
-    meck:expect(openrouter, chat, fun(_Msgs, _Opts) ->
+    meck:expect(erl_llm, chat, fun(_Msgs, _Opts) ->
         N = counters:get(CallCount, 1),
         counters:add(CallCount, 1, 1),
         case N of

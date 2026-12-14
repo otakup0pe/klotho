@@ -8,10 +8,11 @@
 An Erlang/OTP library for LLM agent tool-use loops. Named after the
 Greek Fate who spins the thread of life.
 
-This is a key component of `moirai` (the Fate who allots) the
-reference harness that wires klotho together with
-[erl_openrouter](https://github.com/otakup0pe/erl_openrouter) and
-[erl_mcp](https://github.com/otakup0pe/erl_mcp).
+This is a key component of `moirai` (the Fate who allots), the
+reference harness that wires Klotho to the neutral
+[erl_llm](https://github.com/otakup0pe/erl_llm) contract, the
+[lachesis](https://github.com/otakup0pe/lachesis) route orchestrator,
+provider applications, and [erl_mcp](https://github.com/otakup0pe/erl_mcp).
 
 ## Requirements
 
@@ -44,7 +45,12 @@ EchoTool = #klotho_tool{
 },
 
 Config = #{
-    llm => #{model => <<"anthropic/claude-sonnet-4">>, temperature => 0.7},
+    llm => #{
+        orchestrator => lachesis,
+        model => <<"claude-sonnet-4-5">>,
+        temperature => 0.7,
+        opts => #{provider => anthropic}
+    },
     tools => [EchoTool],
     user_messages => [<<"Echo the word 'hello'">>],
     max_steps => 10
@@ -60,7 +66,12 @@ Config = #{
 
 ```erlang
 Config = #{
-    llm => #{model => <<"anthropic/claude-sonnet-4">>, temperature => 0.7},
+    llm => #{
+        orchestrator => lachesis,
+        model => <<"claude-sonnet-4-5">>,
+        temperature => 0.7,
+        opts => #{provider => anthropic}
+    },
     tools => [EchoTool],
     user_messages => [<<"What tools do you have?">>],
     max_steps => 10,
@@ -94,20 +105,23 @@ lifetime.
 Klotho owns the LLM loop and optional tool dispatch:
 
 1. Builds a conversation from system and user messages.
-2. Sends it through `erl_openrouter`.
+2. Sends it through the configured `erl_llm_orchestrator` (the neutral core by default).
 3. Runs requested tool handlers in parallel.
 4. Returns tool results to the model until it finishes or a bound is hit.
 5. Returns the final response and a complete step trace.
 6. Accepts follow-up messages through `resume/2`.
 
 It does not own memory, implement tools, run a persistent controller,
-compact history, or abstract multiple LLM providers.
+compact history, or choose provider policy. The consumer selects an
+orchestrator with `llm.orchestrator`; route and provider choices remain
+orchestrator-specific values in `llm.opts`.
 
 ## Configuration
 
 ```erlang
 #{
     llm               := #{
+        orchestrator   => module(),              %% default erl_llm
         model          := binary(),
         temperature    => number(),
         operation      => term(),
@@ -131,7 +145,8 @@ compact history, or abstract multiple LLM providers.
 }
 ```
 
-Unknown keys in `llm.opts` pass through to `openrouter:chat/2`.
+Unknown keys in `llm.opts` pass through to the configured orchestrator.
+An orchestrator decides which keys are policy and which reach its backend.
 Top-level `model`, `temperature`, and `operation` values take
 precedence over matching entries in `opts`.
 
@@ -200,7 +215,7 @@ long-running cleanup from the callback rather than blocking it.
 ```
 
 `input_schema` uses the JSON Schema shape accepted by both MCP
-`inputSchema` and OpenRouter `function.parameters`.
+`inputSchema` and neutral LLM function tools.
 
 ## Optional MCP Integration
 
@@ -220,7 +235,10 @@ tools discovered by an
 }),
 
 Config = #{
-    llm => #{model => <<"anthropic/claude-sonnet-4">>},
+    llm => #{
+        model => <<"claude-sonnet-4-5">>,
+        opts => #{provider => anthropic}
+    },
     tools => McpTools,
     user_messages => [<<"Summarize the README">>]
 },
@@ -288,13 +306,22 @@ phases:
 
 ## Related Projects
 
-- [erl_openrouter](https://github.com/otakup0pe/erl_openrouter) — LLM transport with tool use
+- [erl_llm](https://github.com/otakup0pe/erl_llm) — neutral contract and standalone execution
+- [lachesis](https://github.com/otakup0pe/lachesis) — route policy and resilience orchestrator
+- [erl_openrouter](https://github.com/otakup0pe/erl_openrouter) — OpenRouter backend
+- [erl_anthropic](https://github.com/otakup0pe/erl_anthropic) — Anthropic backend
 - [erl_mcp](https://github.com/otakup0pe/erl_mcp) — optional MCP client adapter
 
 ## Testing
 
+`make test` uses local dependency checkouts when present. CI and release checks
+use `make test-locked`, which runs in fresh Docker volumes and resolves the
+versions in `rebar.lock`. Use `make dev-upgrade DEP=erl_llm` to refresh the
+core pin after changing its release tag.
+
 ```console
 make test
+make test-locked
 make local-test
 make local-eunit
 make dialyzer

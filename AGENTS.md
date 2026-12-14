@@ -2,16 +2,15 @@
 
 ## Project
 
-klotho is an Erlang/OTP library for the LLM agent tool-use loop.  It
-drives single or multi-turn conversations through an openrouter
-provided LLM with tool calls, dispatching to caller-provided handlers,
-and returning results with full step traces. Requires OTP 27+ and
-erl_openrouter for LLM transport.
+klotho is an Erlang/OTP library for the LLM agent tool-use loop. It
+drives single or multi-turn conversations through a configured
+`erl_llm_orchestrator`, dispatches tool calls to caller-provided handlers,
+and returns results with full step traces. Requires OTP 27+ and `erl_llm`.
 
 ## Build and Test
 
-Tests must always be invoked via `make test`. Code quality may be
-assesed via `make dialyzer`.
+Use `make test` for development and `make test-locked` for CI and release
+verification. The locked gate resolves `rebar.lock` without local checkouts.
 
 ## Public API
 
@@ -62,9 +61,10 @@ EUnit modules (suffix `_tests`):
    with the full conversation history for consumer-side handling.
    `infinity` disables the turn limit for consumer-driven sessions.
 
-5. **OpenRouter-first, no provider behaviour yet** -- A TODO marks the
-   provider abstraction seam. The behaviour emerges when a second
-   provider exists.
+5. **Provider-blind agent loop** -- Klotho calls the configured
+   `erl_llm_orchestrator` with the consumer-supplied `llm.opts`; the default
+   is `erl_llm`. Provider registration, authentication, wire translation,
+   and routing policy stay outside Klotho.
 
 6. **Tool shape is interchangeable** -- `#klotho_tool.input_schema`
    uses the same JSON Schema map as MCP inputSchema and OpenRouter
@@ -86,8 +86,11 @@ EUnit modules (suffix `_tests`):
 
 ## Dependencies
 
-- `erl_openrouter` (git) -- LLM transport with tool-use support
+- `erl_llm` (git) -- neutral LLM contract and default standalone orchestrator
 - `erl_mcp` (git) -- Optional MCP http/beam-local implementation
+
+Consumers may configure `lachesis` or another `erl_llm_orchestrator`; Klotho
+does not depend on one.
 
 ## Conventions
 
